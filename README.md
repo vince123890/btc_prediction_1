@@ -25,6 +25,22 @@ vercel dev
 
 Buka `http://localhost:3000`, lalu isi API key Gemini (gratis, dari Google AI Studio) di Settings. Sumber data tambahan (Coinalyze, FRED, CryptoPanic, SoSoValue, bitcoin-data.com) opsional — lihat `.env.example`.
 
+## Notifikasi Telegram (opsional)
+
+Endpoint `api/alert.js` mengirim notifikasi Telegram **saat sinyal berubah** (mis. WAIT→LONG). Sinyal dihitung **rule-based tanpa AI** dari komposit yang sudah ada di snapshot (trend context 60% + smart money score 40%, dengan hysteresis anti bolak-balik) — jadi **tidak butuh Gemini key di server**; analisis AI tetap kamu jalankan sendiri di dashboard setelah menerima notif. State sinyal terakhir disimpan di pesan ter-pin chat Telegram (tetap tanpa database).
+
+Setup (semua gratis):
+
+1. **Buat bot**: chat @BotFather di Telegram → `/newbot` → salin token.
+2. **Ambil chat id**: kirim pesan apa saja ke bot barumu, lalu buka `https://api.telegram.org/bot<TOKEN>/getUpdates` — chat id ada di `result[0].message.chat.id`. (Kalau dipakai di group: undang bot, jadikan admin dengan izin pin message.)
+3. **Set env vars di Vercel** (Settings → Environment Variables): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `ALERT_SECRET` (string acak), opsional `ALERT_SYMBOLS` (default `BTC`) dan `DASHBOARD_URL`. Redeploy.
+4. **Daftarkan cron gratisan** (mis. [cron-job.org](https://cron-job.org)) yang memanggil tiap 15–30 menit:
+   `https://<app-kamu>.vercel.app/api/alert?secret=<ALERT_SECRET>`
+
+Run pertama mengirim pesan "Alert aktif" berisi sinyal saat ini; run berikutnya diam kecuali sinyal berubah. Response JSON endpoint menampilkan status per coin untuk debugging (`notified`, `composite`, error per sumber).
+
+> Catatan: Vercel Cron di plan Hobby dibatasi 1×/hari, karena itu pakai cron eksternal untuk frekuensi 15–30 menit.
+
 ## Dokumentasi
 
 - [specs/001-btc-council-core/spec.md](specs/001-btc-council-core/spec.md) — requirement lengkap
