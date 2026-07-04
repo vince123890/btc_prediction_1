@@ -133,7 +133,15 @@ const cacheStale = (entry, ttl) => !entry?.ts || (Date.now() - entry.ts) > ttl;
 //  Formatters
 // ─────────────────────────────────────────────────────────────────────────────
 const fmt = {
-  usd: (n) => n == null ? '—' : '$' + Number(n).toLocaleString('en-US', { maximumFractionDigits: 0 }),
+  // Desimal adaptif: BTC $109,234 · SOL $152.34 · XRP $1.0432 (0 desimal untuk
+  // harga besar membuat semua level XRP tampil "$1" — bug price ladder)
+  usd: (n) => {
+    if (n == null) return '—';
+    const v = Number(n);
+    const a = Math.abs(v);
+    const digits = a >= 1000 ? 0 : a >= 10 ? 2 : a >= 0.01 ? 4 : 6;
+    return '$' + v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+  },
   pct: (n) => n == null ? '—' : (n >= 0 ? '+' : '') + Number(n).toFixed(2) + '%',
   ago: (n) => {
     if (!n) return '';

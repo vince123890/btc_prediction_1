@@ -60,6 +60,14 @@ function escTg(s) {
   return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+/** Format USD desimal adaptif — sama dengan fmt.usd di app.js (XRP jangan tampil "$1") */
+function fmtUsd(n) {
+  const v = Number(n);
+  const a = Math.abs(v);
+  const digits = a >= 1000 ? 0 : a >= 10 ? 2 : a >= 0.01 ? 4 : 6;
+  return '$' + v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+
 const json = (status, body) => new Response(JSON.stringify(body), {
   status,
   headers: { 'content-type': 'application/json' },
@@ -122,7 +130,7 @@ function buildMessage({ sym, snap, sig, prev }, dashboardUrl) {
       ? `${icon} <b>${escTg(sym)} — Sinyal berubah: ${escTg(prev)} → ${escTg(sig.direction)}</b> (${escTg(sig.confidence)})`
       : `${icon} <b>${escTg(sym)} — Alert aktif. Sinyal saat ini: ${escTg(sig.direction)}</b> (${escTg(sig.confidence)})`,
     price != null
-      ? `Harga: $${Number(price).toLocaleString('en-US', { maximumFractionDigits: 0 })}`
+      ? `Harga: ${fmtUsd(price)}`
         + (chg != null ? ` (${chg >= 0 ? '+' : ''}${Number(chg).toFixed(2)}% 24h)` : '')
       : null,
     '',
