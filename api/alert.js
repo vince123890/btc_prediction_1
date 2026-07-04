@@ -222,6 +222,13 @@ export default async function handler(request) {
       });
     } catch (e) {
       sendErrors.push({ symbol: c.sym, error: e.message });
+      // Notif gagal terkirim → kembalikan state coin ini ke nilai lama supaya
+      // run berikutnya mendeteksi perubahan yang sama dan mencoba kirim ulang.
+      // Tanpa ini, state baru tersimpan dan notifikasi hilang permanen.
+      if (state[c.sym]) newState[c.sym] = state[c.sym];
+      else delete newState[c.sym];
+      const rep = report.find(x => x.symbol === c.sym);
+      if (rep) rep.notified = false;
     }
   }
 
