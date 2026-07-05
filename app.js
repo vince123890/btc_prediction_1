@@ -33,6 +33,8 @@ const TTL_NUPL_MS = 24 * 3600 * 1000;   // bitcoin-data.com: 8 req/jam, 15/hari 
 const TTL_ETF_MS  = 4 * 3600 * 1000;    // ETF flow update harian → 4 jam aman
 // v9: multi-coin
 const STORAGE_SYMBOL = 'btc_bandarmologi_symbol';
+// v13: rencana terkunci — secret sama dengan ALERT_SECRET di Vercel env
+const STORAGE_PLAN_SECRET = 'btc_bandarmologi_plan_secret';
 const COIN_LIST = ['BTC', 'ETH', 'SOL', 'XRP'];
 const COIN_NAMES = { BTC: 'Bitcoin', ETH: 'Ethereum', SOL: 'Solana', XRP: 'XRP' };
 
@@ -97,6 +99,12 @@ const state = {
   councilPhase: null,           // ← v5: 'debate' | 'judge' | 'final' | null
   coinalyzeKey: '',             // ← v6: Coinalyze API key (opsional, GRATIS, terpisah dari Gemini)
   dataKeys: { soso: '', fred: '', cryptopanic: '', btcdata: '' },  // ← v8: FREE KEY opsional
+  // v13: rencana terkunci (single source of truth, state di server via /api/plan)
+  planSecret: '',
+  planByCoin: {},        // { BTC: {id,dir,eL,eH,sl,sl0,tp1,tp2,st,cAt,exp,...} | null }
+  planHistByCoin: {},    // { BTC: [{dir,st,cAt,xAt,pnl}] }
+  planError: null,
+  planBusy: false,
   // Settings panel
   showSettings: false,
   showKeyValue: false,
@@ -118,6 +126,7 @@ try {
   state.dataKeys = { soso: dk.soso || '', fred: dk.fred || '', cryptopanic: dk.cryptopanic || '', btcdata: dk.btcdata || '' };
   const sym = localStorage.getItem(STORAGE_SYMBOL) || 'BTC';
   if (COIN_LIST.includes(sym)) state.symbol = sym;
+  state.planSecret = localStorage.getItem(STORAGE_PLAN_SECRET) || '';
 } catch (_) { /* localStorage blocked → in-memory only */ }
 
 // ── v8: cache client-side untuk sumber lambat (NUPL 24h, ETF 4h) ─────────────
@@ -252,6 +261,17 @@ const ANALYSIS_SCHEMA = {
     regimeAlignment: { type: 'string', enum: ['SUPPORTS', 'OPPOSES', 'NEUTRAL'] }, // apakah regime mendukung direction
     // ─── v12 addition ────────────────────────────────────────────────────
     trendAlignment:  { type: 'string', enum: ['SUPPORTS', 'OPPOSES', 'NEUTRAL'] }, // apakah kondisi chart M30/H1/H4/D1 mendukung direction
+    // ─── v13: review rencana terkunci (HANYA diisi saat ada plan aktif) ────
+    // Di luar `required` supaya analisis tanpa plan tidak terpengaruh.
+    planReview: {
+      type: 'object',
+      properties: {
+        type:      { type: 'string', enum: ['HOLD', 'TIGHTEN_SL', 'EMERGENCY_CLOSE'] },
+        newSl:     { type: 'number' },   // hanya untuk TIGHTEN_SL — ke arah profit saja
+        reasoning: { type: 'string' },
+      },
+      required: ['type', 'reasoning'],
+    },
   },
   required: ['tradeAction', 'signal', 'signalReasoning', 'supportLevel',
              'resistanceLevel', 'whaleSummary', 'newsHeadlines', 'riskWarning',
@@ -277,6 +297,15 @@ function buildDataSection(s) {
     v == null ? 'N/A' : '$' + (v / divisor).toFixed(2) + suffix;
   // sf = safe toFixed — tidak pernah throw meski v null/NaN/undefined
   const sf = (v, d = 2) => (v != null && !Number.isNaN(+v)) ? Number(v).toFixed(d) : '—';
+  // pf = price format desimal ADAPTIF untuk prompt (aturan sama dengan fmt.usd).
+  // Kritis: pembulatan 0-desimal membuat Gemini melihat "ATR $0" / "S/R $2"
+  // untuk koin murah (XRP/SOL) → level SL/TP yang dikarang salah skala total.
+  const pf = (v) => {
+    if (v == null || Number.isNaN(+v)) return '—';
+    const a = Math.abs(+v);
+    const d = a >= 1000 ? 0 : a >= 10 ? 2 : a >= 0.01 ? 4 : 6;
+    return Number(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+  };
 
   // v8: CryptoPanic menambah voting bullish/bearish per berita
   const newsLines = (s.news && s.news.length > 0)
@@ -385,20 +414,43 @@ function buildDataSection(s) {
     if (!a) return `• ${label}: data tidak tersedia`;
     const price = s.ticker?.price;
     const vwapTag = a.vwap && price
-      ? (price > a.vwap ? `harga DI ATAS VWAP $${sf(a.vwap, 0)} (bullish)` : `harga DI BAWAH VWAP $${sf(a.vwap, 0)} (bearish)`)
+      ? (price > a.vwap ? `harga DI ATAS VWAP $${pf(a.vwap)} (bullish)` : `harga DI BAWAH VWAP $${pf(a.vwap)} (bearish)`)
       : 'VWAP N/A';
     const volTag = a.volume ? `volume ${a.volume.trend}${a.volume.spike ? ' + SPIKE' : ''}` : '';
     const swingTag = a.swing
-      ? `swing R $${a.swing.nearestResistance ? sf(a.swing.nearestResistance, 0) : '—'} / S $${a.swing.nearestSupport ? sf(a.swing.nearestSupport, 0) : '—'}`
+      ? `swing R $${a.swing.nearestResistance ? pf(a.swing.nearestResistance) : '—'} / S $${a.swing.nearestSupport ? pf(a.swing.nearestSupport) : '—'}`
       : '';
-    return `• ${label}: ATR ${a.atr ? '$' + sf(a.atr, 0) : '—'} (${a.atrPct ? sf(a.atrPct, 2) + '%' : '—'} volatilitas) · ${vwapTag} · ${volTag} · ${swingTag}`;
+    return `• ${label}: ATR ${a.atr ? '$' + pf(a.atr) : '—'} (${a.atrPct ? sf(a.atrPct, 2) + '%' : '—'} volatilitas) · ${vwapTag} · ${volTag} · ${swingTag}`;
   };
   const advancedBlock = (adv.h1 || adv.h4 || adv.d1) ? `
 ═══ VOLATILITY · VWAP · VOLUME · SWING S/R (computed) ═══
 ${advLine('h1', '1H')}
 ${advLine('h4', '4H')}
 ${advLine('d1', '1D')}
-PENTING untuk SL/TP: gunakan ATR sebagai basis. SL minimal 1.5× ATR dari entry, TP minimal 2-3× ATR. Jangan set SL/TP lebih sempit dari ATR (akan kena noise).` : '';
+PENTING untuk SL/TP: JANGAN turunkan level sendiri dari ATR — pakai KANDIDAT LEVEL ENGINE di blok berikutnya.` : '';
+
+  // ── LEVEL ENGINE — zona akumulasi/distribusi + kandidat level deterministik ─
+  // Satu-satunya sumber angka entry/SL/TP yang boleh dipakai AI.
+  const le = s.levelEngine;
+  const levelEngineBlock = (le?.quality === 'OK') ? (() => {
+    const zoneLines = (le.zones || []).map(z =>
+      `  - ${z.kind === 'ACC' ? 'AKUMULASI' : 'DISTRIBUSI'} $${pf(z.lo)}–$${pf(z.hi)} (${z.pos === 'BELOW' ? 'di bawah harga' : z.pos === 'ABOVE' ? 'di atas harga' : 'DI HARGA SEKARANG'}, vol ${z.volPct}%, delta ${z.deltaPct >= 0 ? '+' : ''}${z.deltaPct}%)`
+    ).join('\n');
+    const candLine = (label, c, reason) => c
+      ? `• KANDIDAT ${label}: entry $${pf(c.entryLow)}–$${pf(c.entryHigh)} · SL $${pf(c.sl)} · TP1 $${pf(c.tp1)} (RR 1:${c.rr1}) · TP2 $${pf(c.tp2)} (RR 1:${c.rr2})\n  basis: ${c.basis.join('; ')}`
+      : `• KANDIDAT ${label}: TIDAK ADA — ${reason || 'struktur tidak mendukung'} → arah ini WAJIB WAIT`;
+    const smr = le.smartMoneyRead || {};
+    return `
+
+═══ LEVEL ENGINE — ZONA AKUMULASI/DISTRIBUSI (computed dari volume profile 4H + delta taker, WAJIB DIPAKAI) ═══
+• ATR(4H): $${pf(le.atrH4)} · VWAP(4H): $${pf(le.vwapH4)} · POC: $${pf(le.poc)}
+• Zona volume tinggi (17 hari terakhir):
+${zoneLines || '  (tidak ada zona signifikan)'}
+${candLine('LONG', le.candidates?.long, le.candidates?.longReason)}
+${candLine('SHORT', le.candidates?.short, le.candidates?.shortReason)}
+• Smart money read: CVD ${smr.cvdSignal ?? 'N/A'} · OI 24h ${smr.oiChange24h != null ? (smr.oiChange24h >= 0 ? '+' : '') + smr.oiChange24h + '%' : 'N/A'} · taker ratio ${smr.takerRatio ?? 'N/A'} · score ${smr.smsScore ?? 'N/A'}/100
+• ATURAN MUTLAK: entryLow/entryHigh/stopLoss/takeProfit1/takeProfit2 HARUS memakai kandidat di atas APA ADANYA, atau bergeser MAKSIMAL ±0.25×ATR(4H) = ±$${pf(le.atrH4 * 0.25)} dengan justifikasi eksplisit. DILARANG KERAS mengarang level lain. Kalau kandidat arah pilihanmu TIDAK ADA → direction WAJIB WAIT.`;
+  })() : '';
 
   // v5.3: Pakai marketStats (computed) sebagai sumber utama, fallback coingecko
   const ms = s.marketStats || {};
@@ -572,8 +624,8 @@ ${extraOnchainLines.join('\n')}` : '';
   const lm = s.liqMagnets;
   if (lm) {
     instLines.push(`• Liquidation MAGNET [ESTIMASI KASAR ±2-5%]:`);
-    instLines.push(`  - Zona BAWAH (long liq): $${lm.downMagnet.from.toLocaleString()}–$${lm.downMagnet.to.toLocaleString()} | est. 25x $${lm.longLiqs[2].price.toLocaleString()}, 50x $${lm.longLiqs[1].price.toLocaleString()}`);
-    instLines.push(`  - Zona ATAS (short liq/squeeze): $${lm.upMagnet.from.toLocaleString()}–$${lm.upMagnet.to.toLocaleString()} | est. 25x $${lm.shortLiqs[2].price.toLocaleString()}, 50x $${lm.shortLiqs[1].price.toLocaleString()}`);
+    instLines.push(`  - Zona BAWAH (long liq): $${pf(lm.downMagnet.from)}–$${pf(lm.downMagnet.to)} | est. 25x $${pf(lm.longLiqs[2].price)}, 50x $${pf(lm.longLiqs[1].price)}`);
+    instLines.push(`  - Zona ATAS (short liq/squeeze): $${pf(lm.upMagnet.from)}–$${pf(lm.upMagnet.to)} | est. 25x $${pf(lm.shortLiqs[2].price)}, 50x $${pf(lm.shortLiqs[1].price)}`);
   }
   const institutionalBlock = instLines.length ? `
 ═══ INSTITUTIONAL & CROSS-EXCHANGE FLOW (v7 — bandarmologi inti) ═══
@@ -586,8 +638,8 @@ ${instLines.join('\n')}` : '';
 • Active Addresses: ${oe.activeAddresses != null ? Number(oe.activeAddresses).toLocaleString() : 'N/A'}${oe.adrTrend ? ' → ' + oe.adrTrend + (oe.adrTrend === 'RISING' ? ' (demand jaringan naik, bullish)' : oe.adrTrend === 'FALLING' ? ' (aktivitas melemah)' : '') : ''}` : '';
 
   return `═══ HARGA & MARKET — ${coinName} (${sym}) ═══
-• ${sym}/USDT spot: $${num(s.ticker?.price, 2)}
-• 24h change: ${num(s.ticker?.change24h)}% | High/Low: $${num(s.ticker?.high24h, 0)} / $${num(s.ticker?.low24h, 0)}
+• ${sym}/USDT spot: $${pf(s.ticker?.price)}
+• 24h change: ${num(s.ticker?.change24h)}% | High/Low: $${pf(s.ticker?.high24h)} / $${pf(s.ticker?.low24h)}
 • 7d / 30d: ${num(change7d)}% / ${num(change30d)}%
 • Market cap: ${big(mcap, 1e12, 'T')}
 • 24h volume: ${big(s.ticker?.volume24h)}
@@ -598,7 +650,7 @@ ${smsBlock}${regimeBlock}${cvBlock}${sqBlock}
 • Top bid walls: ${big(s.orderBook?.bidWall, 1e6, 'M')}
 • Top ask walls: ${big(s.orderBook?.askWall, 1e6, 'M')}
 • Bid dominance: ${s.orderBook?.ratio ? (s.orderBook.ratio * 100).toFixed(1) + '%' : 'N/A'}
-• Best bid: $${num(s.orderBook?.bids?.[0]?.price, 0)} | Best ask: $${num(s.orderBook?.asks?.[0]?.price, 0)}
+• Best bid: $${pf(s.orderBook?.bids?.[0]?.price)} | Best ask: $${pf(s.orderBook?.asks?.[0]?.price)}
 
 ═══ DERIVATIVES INTELLIGENCE (Binance Futures) ═══
 • Funding rate (perp): ${num(s.funding?.fundingRate, 4)}%  ${(s.funding?.fundingRate ?? 0) > 0.01 ? '(longs crowded — pay shorts)' : (s.funding?.fundingRate ?? 0) < -0.01 ? '(shorts crowded — pay longs)' : '(neutral)'}
@@ -611,7 +663,7 @@ ${fmtInd('m30', '30M')}
 ${fmtInd('h1', '1H')}
 ${fmtInd('h4', '4H')}
 ${fmtInd('d1', '1D')}
-${confluenceLine}${trendContextBlock}${advancedBlock}${optBlock}${onChainBlock}${macroBlock}
+${confluenceLine}${trendContextBlock}${advancedBlock}${levelEngineBlock}${optBlock}${onChainBlock}${macroBlock}
 
 ═══ SENTIMENT & NETWORK ═══
 • Fear & Greed: ${s.fearGreed?.value ?? 'N/A'} (${s.fearGreed?.label ?? 'N/A'})
@@ -619,7 +671,21 @@ ${confluenceLine}${trendContextBlock}${advancedBlock}${optBlock}${onChainBlock}$
 • Mempool fast fee: ${s.mempool?.fastestFee ?? 'N/A'} sat/vB
 
 ═══ BERITA TERKINI ═══
-${newsLines}`;
+${newsLines}${(() => {
+    // ── v13: RENCANA AKTIF TERKUNCI — AI hanya boleh mengelola, bukan mengganti
+    const plan = state.planByCoin?.[sym];
+    if (!plan) return '';
+    return `
+
+═══ RENCANA AKTIF (TERKUNCI — SINGLE SOURCE OF TRUTH) ═══
+• ${plan.dir} · status ${plan.st} · dibuat ${new Date(plan.cAt).toISOString().slice(0, 16)}Z · sumber ${plan.src}
+• Entry $${pf(plan.eL)}–$${pf(plan.eH)} · SL $${pf(plan.sl)} · TP1 $${pf(plan.tp1)} · TP2 $${pf(plan.tp2)}
+• ATURAN MUTLAK: rencana ini TERKUNCI sampai TP/SL tersentuh. Kamu WAJIB mengisi field planReview dan HANYA boleh memilih:
+  - HOLD → kondisi masih mendukung, tidak ada aksi.
+  - TIGHTEN_SL (+newSl) → perketat SL KE ARAH PROFIT SAJA (${plan.dir === 'LONG' ? 'newSl > SL sekarang dan < harga' : 'newSl < SL sekarang dan > harga'}). TIDAK PERNAH memperlebar.
+  - EMERGENCY_CLOSE → HANYA jika ada pembalikan ekstrem (OI flush besar / regime flip / berita besar berlawanan arah).
+• DILARANG mengusulkan entry/TP baru atau menggeser level. Field tradeAction levels akan DIABAIKAN oleh sistem selama rencana aktif — isi tradeAction dengan level rencana di atas apa adanya.`;
+  })()}`;
 }
 
 /**
@@ -718,7 +784,7 @@ ATURAN KETAT (PASTI DIPATUHI):
 • LONG → stopLoss < entryLow < entryHigh < takeProfit1 < takeProfit2
 • SHORT → takeProfit2 < takeProfit1 < entryLow < entryHigh < stopLoss
 • WAIT → semua harga ≈ harga current
-• SL/TP HARUS berbasis ATR: jarak SL ≥ 1.5× ATR(1H atau 4H), TP1 ≥ 2× ATR, TP2 ≥ 3× ATR. Sejajarkan dengan swing S/R terdekat bila ada.
+• LEVEL WAJIB DARI LEVEL ENGINE: entryLow/entryHigh/stopLoss/takeProfit1/takeProfit2 diambil dari KANDIDAT LEVEL ENGINE (blok di atas) apa adanya, atau geser maksimal ±0.25×ATR(4H) dengan justifikasi. Output level di luar itu = INVALID dan akan DITOLAK oleh validator. Kalau kandidat arah pilihanmu tidak ada → WAIT.
 • riskRewardRatio minimum 1.5 untuk LONG/SHORT (kalau tidak tercapai → WAIT)
 • Mixed/kontra signal → WAIT (jangan paksa direction)
 • signalReasoning: tepat 3 poin singkat (cite specific data dari LAYER yang berbeda — misal: 1 dari TA, 1 dari derivatives, 1 dari on-chain/macro)
@@ -1315,6 +1381,7 @@ ATURAN HARGA KETAT:
 - LONG → stopLoss < entryLow < entryHigh < takeProfit1 < takeProfit2
 - SHORT → takeProfit2 < takeProfit1 < entryLow < entryHigh < stopLoss
 - WAIT → semua harga ≈ harga current
+- LEVEL WAJIB DARI LEVEL ENGINE: pakai KANDIDAT LEVEL ENGINE (blok data) apa adanya, atau geser maksimal ±0.25×ATR(4H) dengan justifikasi. Level di luar itu DITOLAK validator. Kandidat arah pilihanmu tidak ada → WAIT.
 
 Isi semua field sesuai schema. signalReasoning: 3 poin cite layer berbeda. Bahasa Indonesia untuk semua field text.`;
 }
@@ -1464,6 +1531,269 @@ function setSymbol(sym) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+//  v13: Rencana terkunci — klien /api/plan (state bersama dengan cron Telegram)
+// ─────────────────────────────────────────────────────────────────────────────
+
+async function fetchPlans() {
+  if (!state.planSecret) return;
+  try {
+    const r = await fetch(`/api/plan?secret=${encodeURIComponent(state.planSecret)}&symbol=ALL`);
+    if (r.status === 401) { state.planError = 'Plan secret salah — cek Settings (harus sama dengan ALERT_SECRET di Vercel).'; render(); return; }
+    const d = await r.json();
+    if (!r.ok) throw new Error(d?.message || `HTTP ${r.status}`);
+    state.planByCoin = {};
+    state.planHistByCoin = {};
+    for (const [sym, v] of Object.entries(d)) {
+      state.planByCoin[sym] = v?.plan || null;
+      state.planHistByCoin[sym] = v?.hist || [];
+    }
+    state.planError = null;
+    render();
+  } catch (_) { /* jaringan/endpoint gagal → biarkan state lama, coba lagi nanti */ }
+}
+
+async function planPost(body) {
+  const r = await fetch(`/api/plan?secret=${encodeURIComponent(state.planSecret)}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const d = await r.json().catch(() => null);
+  return { ok: r.ok, status: r.status, data: d };
+}
+
+/** Kunci hasil analisis AI saat ini sebagai rencana (server validasi ulang) */
+async function lockPlan() {
+  const analysis = state.analysis;
+  const ta = analysis?.tradeAction;
+  if (!ta || ta.direction === 'WAIT') return;
+  if (!state.planSecret) {
+    state.planError = 'Isi Plan Secret di Settings dulu (sama dengan ALERT_SECRET di Vercel).';
+    state.showSettings = true;
+    render();
+    return;
+  }
+  state.planBusy = true; render();
+  try {
+    const { ok, status, data } = await planPost({
+      action: 'create',
+      symbol: state.symbol,
+      plan: {
+        dir: ta.direction,
+        eL: ta.entryLow, eH: ta.entryHigh,
+        sl: ta.stopLoss, tp1: ta.takeProfit1, tp2: ta.takeProfit2,
+        src: 'ai',
+        note: (analysis._levelsSource === 'engine_fallback' ? 'level engine (AI arah saja)' : 'analisis AI + level engine'),
+      },
+    });
+    if (ok) {
+      state.planError = null;
+      await fetchPlans();
+    } else if (status === 409) {
+      state.planError = `Sudah ada rencana aktif ${state.symbol} — batalkan dulu sebelum mengunci yang baru.`;
+    } else {
+      state.planError = (data?.message || `Gagal (${status})`) + (data?.violations ? ` — ${data.violations.join('; ')}` : '');
+    }
+  } catch (e) {
+    state.planError = 'Gagal menghubungi /api/plan: ' + e.message;
+  } finally {
+    state.planBusy = false; render();
+  }
+}
+
+async function cancelPlan() {
+  const plan = state.planByCoin?.[state.symbol];
+  if (!plan || !state.planSecret) return;
+  if (!confirm(`Batalkan rencana ${plan.dir} ${state.symbol}? Rencana pindah ke riwayat sebagai CLOSED_MANUAL.`)) return;
+  state.planBusy = true; render();
+  try {
+    const { ok, data } = await planPost({ action: 'cancel', symbol: state.symbol });
+    state.planError = ok ? null : (data?.message || 'Gagal membatalkan.');
+    await fetchPlans();
+  } catch (e) {
+    state.planError = 'Gagal menghubungi /api/plan: ' + e.message;
+  } finally {
+    state.planBusy = false; render();
+  }
+}
+
+/** Terapkan saran TIGHTEN_SL dari AI (server tolak kalau bukan ke arah profit) */
+async function applyTightenSl(newSl) {
+  if (!state.planSecret || !isFinite(+newSl)) return;
+  state.planBusy = true; render();
+  try {
+    const { ok, data } = await planPost({ action: 'tighten_sl', symbol: state.symbol, sl: +newSl });
+    state.planError = ok ? null : (data?.message || 'SL ditolak server.');
+    await fetchPlans();
+  } catch (e) {
+    state.planError = 'Gagal menghubungi /api/plan: ' + e.message;
+  } finally {
+    state.planBusy = false; render();
+  }
+}
+
+function savePlanSecret(val) {
+  state.planSecret = (val || '').trim();
+  try {
+    if (state.planSecret) localStorage.setItem(STORAGE_PLAN_SECRET, state.planSecret);
+    else localStorage.removeItem(STORAGE_PLAN_SECRET);
+  } catch (_) {}
+  state.planError = null;
+  render();
+  fetchPlans();
+}
+
+function clearPlanSecret() {
+  state.planSecret = '';
+  state.planByCoin = {};
+  state.planHistByCoin = {};
+  try { localStorage.removeItem(STORAGE_PLAN_SECRET); } catch (_) {}
+  render();
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Validasi level vs LEVEL ENGINE — patokan tunggal.
+//  Cermin dari validateTradeLevels di api/_lib/levels.js (browser tidak bisa
+//  impor modul server). Angka mustahil (XRP SL $7) tidak akan pernah lolos.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const REPAIR_LEVELS_SCHEMA = {
+  type: 'object',
+  properties: {
+    entryLow:    { type: 'number' },
+    entryHigh:   { type: 'number' },
+    stopLoss:    { type: 'number' },
+    takeProfit1: { type: 'number' },
+    takeProfit2: { type: 'number' },
+  },
+  required: ['entryLow', 'entryHigh', 'stopLoss', 'takeProfit1', 'takeProfit2'],
+};
+
+function validateTradeLevelsClient(ta, engine, spot) {
+  const violations = [];
+  const atr = engine?.atrH4;
+  if (!atr || !spot) return { ok: false, violations: ['engine/spot tidak tersedia'], snapped: null };
+  const long = ta.direction === 'LONG';
+  const { entryLow, entryHigh } = ta;
+  const sl = ta.stopLoss, tp1 = ta.takeProfit1, tp2 = ta.takeProfit2;
+  if ([entryLow, entryHigh, sl, tp1, tp2].some(v => typeof v !== 'number' || !isFinite(v) || v <= 0)) {
+    return { ok: false, violations: ['level bukan angka valid'], snapped: null };
+  }
+
+  const ordered = long
+    ? sl < entryLow && entryLow <= entryHigh && entryHigh < tp1 && tp1 < tp2
+    : sl > entryHigh && entryHigh >= entryLow && entryLow > tp1 && tp1 > tp2;
+  if (!ordered) violations.push(`urutan level salah untuk ${ta.direction}`);
+
+  const entryMid = (entryLow + entryHigh) / 2;
+  if (Math.abs(entryMid - spot) > Math.max(1.5 * atr, 0.025 * spot)) violations.push('entry terlalu jauh dari harga sekarang');
+  if (entryHigh - entryLow > 2 * atr) violations.push('zona entry terlalu lebar (maks 2×ATR)');
+  const slDist = Math.abs(entryMid - sl);
+  if (slDist < 1 * atr || slDist > 6 * atr) violations.push('jarak SL harus 1×–6× ATR dari tengah entry');
+  if (Math.abs(tp1 - entryMid) > 8 * atr) violations.push('TP1 terlalu jauh (maks 8×ATR)');
+  if (Math.abs(tp2 - entryMid) > 12 * atr) violations.push('TP2 terlalu jauh (maks 12×ATR)');
+
+  // Jangkar ke kandidat engine: ≤0.25×ATR terima · 0.25–0.5×ATR snap · >0.5×ATR tolak
+  let snapped = null, snappedAny = false;
+  const cand = long ? engine.candidates?.long : engine.candidates?.short;
+  if (cand) {
+    snapped = { entryLow, entryHigh, stopLoss: sl, takeProfit1: tp1, takeProfit2: tp2 };
+    const pairs = [['entryLow', cand.entryLow], ['entryHigh', cand.entryHigh],
+                   ['stopLoss', cand.sl], ['takeProfit1', cand.tp1], ['takeProfit2', cand.tp2]];
+    for (const [k, cv] of pairs) {
+      const dist = Math.abs(snapped[k] - cv);
+      if (dist > 0.5 * atr) violations.push(`${k} menyimpang >0.5×ATR dari kandidat engine (${fmt.usd(cv)})`);
+      else if (dist > 0.25 * atr) { snapped[k] = cv; snappedAny = true; }
+    }
+  } else {
+    violations.push(`engine tidak punya kandidat ${ta.direction} — arah ini seharusnya WAIT`);
+  }
+
+  const ok = violations.length === 0;
+  return { ok, violations, snapped: ok ? snapped : null, snappedAny };
+}
+
+/** RR dihitung ulang di kode — jangan pernah percaya aritmetika LLM */
+function recomputeRR(ta) {
+  const entryMid = (ta.entryLow + ta.entryHigh) / 2;
+  const risk = Math.abs(entryMid - ta.stopLoss);
+  if (risk > 0) ta.riskRewardRatio = +(Math.abs(ta.takeProfit1 - entryMid) / risk).toFixed(2);
+}
+
+function applyEngineCandidate(ta, cand) {
+  ta.entryLow = cand.entryLow;
+  ta.entryHigh = cand.entryHigh;
+  ta.stopLoss = cand.sl;
+  ta.takeProfit1 = cand.tp1;
+  ta.takeProfit2 = cand.tp2;
+  recomputeRR(ta);
+}
+
+/**
+ * Terapkan validasi ke hasil analisis (quick maupun council):
+ *   valid → terima (+snap halus) · gagal → 1× repair call ke Gemini →
+ *   masih gagal → fallback kandidat engine · tanpa kandidat → paksa WAIT.
+ * analysis._levelsSource: 'ai' | 'ai_snapped' | 'ai_repaired' | 'engine_fallback'
+ *   | 'forced_wait' | 'unvalidated' (engine tidak tersedia).
+ */
+async function enforceEngineLevels(analysis, snapshot, signal) {
+  const ta = analysis?.tradeAction;
+  if (!ta || ta.direction === 'WAIT') return;
+  // Plan aktif = level tradeAction diabaikan UI (papan terkunci yang berlaku)
+  // → tidak perlu validasi/repair, hemat 1 call Gemini.
+  if (state.planByCoin?.[snapshot?.symbol]) { analysis._levelsSource = 'plan_locked'; return; }
+  const engine = snapshot?.levelEngine;
+  const spot = snapshot?.ticker?.price;
+  if (!engine || engine.quality !== 'OK' || !spot) { analysis._levelsSource = 'unvalidated'; return; }
+
+  let res = validateTradeLevelsClient(ta, engine, spot);
+  if (res.ok) {
+    Object.assign(ta, res.snapped);
+    recomputeRR(ta);
+    analysis._levelsSource = res.snappedAny ? 'ai_snapped' : 'ai';
+    return;
+  }
+
+  // Retry 1×: repair call kecil — hanya minta level, schema terpisah
+  try {
+    const cand = ta.direction === 'LONG' ? engine.candidates?.long : engine.candidates?.short;
+    if (cand) {
+      const repairPrompt = `Output level trading sebelumnya MELANGGAR aturan validator:
+${res.violations.map(v => '- ' + v).join('\n')}
+
+Level sebelumnya (${ta.direction}): entry ${ta.entryLow}–${ta.entryHigh}, SL ${ta.stopLoss}, TP1 ${ta.takeProfit1}, TP2 ${ta.takeProfit2}
+KANDIDAT LEVEL ENGINE untuk ${ta.direction} (WAJIB dipakai, toleransi maks ±${(0.25 * engine.atrH4).toFixed(6)}):
+entryLow ${cand.entryLow} · entryHigh ${cand.entryHigh} · stopLoss ${cand.sl} · takeProfit1 ${cand.tp1} · takeProfit2 ${cand.tp2}
+Harga sekarang: ${spot}. Keluarkan level yang benar sesuai kandidat.`;
+      const fixed = await callAgentStructured(state.apiKey, state.model, repairPrompt, REPAIR_LEVELS_SCHEMA, signal);
+      const ta2 = { ...ta, ...fixed };
+      const res2 = validateTradeLevelsClient(ta2, engine, spot);
+      if (res2.ok) {
+        Object.assign(ta, fixed, res2.snapped);
+        recomputeRR(ta);
+        analysis._levelsSource = 'ai_repaired';
+        return;
+      }
+    }
+  } catch (_) { /* repair gagal → lanjut fallback */ }
+
+  // Fallback deterministik: kandidat engine untuk arah pilihan AI
+  const cand = ta.direction === 'LONG' ? engine.candidates?.long : engine.candidates?.short;
+  if (cand) {
+    applyEngineCandidate(ta, cand);
+    analysis._levelsSource = 'engine_fallback';
+    analysis._levelViolations = res.violations;
+  } else {
+    // Arah pilihan AI tidak punya struktur pendukung → tidak ada plan
+    ta.direction = 'WAIT';
+    analysis._levelsSource = 'forced_wait';
+    analysis._levelViolations = res.violations;
+    ta.actionReasoning = (ta.actionReasoning || '') +
+      ' [VALIDATOR: level AI tidak valid dan engine tidak punya kandidat arah ini → dipaksa WAIT]';
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 //  AI Analysis (browser → Gemini langsung)
 // ─────────────────────────────────────────────────────────────────────────────
 let _analysisAbortCtrl = null;
@@ -1526,6 +1856,12 @@ async function loadAnalysis() {
         mode: 'quick',
       };
     }
+
+    // Validasi level vs LEVEL ENGINE — snap/repair/fallback sebelum tampil.
+    // Snapshot yang dipakai = snapshot coin asal (guard race saat ganti coin).
+    try {
+      await enforceEngineLevels(analysis, state.snapshotByCoin[symbol] || state.snapshot, _analysisAbortCtrl.signal);
+    } catch (_) { analysis._levelsSource = 'unvalidated'; }
 
     // v9: cache analisis per coin — pindah coin lalu balik, analisis masih ada
     state.analysisByCoin[symbol] = analysis;
@@ -2011,6 +2347,42 @@ function viewSettings() {
       </div>
     </div>
 
+    <!-- v13: Plan Secret — rencana terkunci + notif Telegram -->
+    <div class="mt-6 pt-5 border-t border-zinc-800">
+      <label class="block text-[10px] uppercase tracking-[0.15em] text-zinc-500 mb-2">
+        Plan Secret <span class="text-zinc-600 normal-case tracking-normal">(rencana terkunci — samakan dengan ALERT_SECRET di Vercel env)</span>
+        ${state.planSecret
+          ? `<span class="text-emerald-400 ml-2">● configured</span>`
+          : `<span class="text-zinc-600 ml-2">○ tidak diisi (fitur rencana terkunci off, analisis tetap jalan)</span>`}
+      </label>
+      <div class="grid grid-cols-12 gap-4">
+        <div class="col-span-12 md:col-span-8">
+          <div class="flex gap-2">
+            <input
+              id="plan-secret-input"
+              type="password"
+              value="${esc(state.planSecret)}"
+              placeholder="Nilai ALERT_SECRET yang sama dengan di Vercel"
+              class="flex-1 bg-black border border-zinc-700 px-3 py-2.5 text-sm text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-emerald-500 transition-colors"
+              autocomplete="off" spellcheck="false"
+            />
+            <button onclick="window._app.savePlanSecret(document.getElementById('plan-secret-input').value)"
+              class="bg-emerald-500 hover:bg-emerald-400 text-black px-5 py-2.5 text-[10px] uppercase tracking-[0.15em] font-medium transition-colors">
+              Save
+            </button>
+            ${state.planSecret ? `<button onclick="window._app.clearPlanSecret()"
+              class="border border-zinc-700 hover:border-red-500/50 px-4 py-2.5 text-[10px] uppercase tracking-[0.15em] text-red-400/80 transition-colors">
+              Clear
+            </button>` : ''}
+          </div>
+        </div>
+        <div class="col-span-12 md:col-span-4 text-[11px] text-zinc-500 sans space-y-1 border-l border-zinc-800 pl-4">
+          <p class="text-zinc-400">Dengan secret ini dashboard bisa <strong>mengunci rencana</strong> (entry/SL/TP tidak berubah sampai tersentuh), membatalkan, dan memperketat SL — state yang sama dipantau cron Telegram tiap 15 menit.</p>
+          <p class="text-[10px] text-zinc-600">Nilainya = env var <code class="text-zinc-400">ALERT_SECRET</code> di Vercel → Settings → Environment Variables.</p>
+        </div>
+      </div>
+    </div>
+
     <!-- v8: FREE KEY data sources tambahan (semua opsional & gratis) -->
     <div id="data-source-keys-section" class="mt-6 pt-5 border-t border-zinc-800">
       <label class="block text-[10px] uppercase tracking-[0.15em] text-zinc-500 mb-1">
@@ -2058,6 +2430,159 @@ function viewApiKeyBadge() {
     <span class="w-1.5 h-1.5 rounded-full ${cfg.dot}"></span>
     <span class="text-[10px] uppercase tracking-[0.15em] ${cfg.text}">${cfg.label}</span>
   </button>`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  v13: Rencana Terkunci — papan patokan tunggal (level TIDAK berubah)
+// ─────────────────────────────────────────────────────────────────────────────
+function viewActivePlan(plan, spot) {
+  const long = plan.dir === 'LONG';
+  const stCfg = {
+    PENDING: { icon: '⏳', label: 'PENDING', desc: 'Menunggu harga masuk zona entry', badge: 'text-amber-400 border-amber-500/40 bg-amber-500/10' },
+    ACTIVE:  { icon: '🟢', label: 'ACTIVE',  desc: 'Posisi berjalan — tunggu TP/SL',  badge: 'text-emerald-400 border-emerald-500/40 bg-emerald-500/10' },
+    TP1_HIT: { icon: '🎯', label: 'TP1 HIT', desc: 'TP1 tercapai · SL di breakeven',  badge: 'text-blue-400 border-blue-500/40 bg-blue-500/10' },
+  };
+  const st = stCfg[plan.st] || stCfg.PENDING;
+  const dirCfg = long
+    ? { text: 'text-emerald-400', border: 'border-emerald-500/50' }
+    : { text: 'text-red-400', border: 'border-red-500/50' };
+
+  const kindStyles = {
+    tp:    { dot: 'bg-emerald-500', text: 'text-emerald-400', accent: 'border-l-emerald-500' },
+    now:   { dot: 'bg-blue-400',    text: 'text-blue-300',    accent: 'border-l-blue-400'    },
+    entry: { dot: 'bg-purple-400',  text: 'text-purple-300',  accent: 'border-l-purple-400'  },
+    sl:    { dot: 'bg-red-500',     text: 'text-red-400',     accent: 'border-l-red-500'     },
+  };
+  const rows = long
+    ? [
+        { p: plan.tp2, l: 'TP2',     k: 'tp',    s: 'Target 2'  },
+        { p: plan.tp1, l: 'TP1',     k: 'tp',    s: 'Target 1'  },
+        { p: spot,     l: 'NOW',     k: 'now',   s: 'Spot'      },
+        { p: plan.eH,  l: 'ENTRY ↑', k: 'entry', s: 'Entry top' },
+        { p: plan.eL,  l: 'ENTRY ↓', k: 'entry', s: 'Entry bot' },
+        { p: plan.sl,  l: 'SL',      k: 'sl',    s: plan.st === 'TP1_HIT' ? 'Breakeven' : 'Stop loss' },
+      ]
+    : [
+        { p: plan.sl,  l: 'SL',      k: 'sl',    s: plan.st === 'TP1_HIT' ? 'Breakeven' : 'Stop loss' },
+        { p: plan.eH,  l: 'ENTRY ↑', k: 'entry', s: 'Entry top' },
+        { p: plan.eL,  l: 'ENTRY ↓', k: 'entry', s: 'Entry bot' },
+        { p: spot,     l: 'NOW',     k: 'now',   s: 'Spot'      },
+        { p: plan.tp1, l: 'TP1',     k: 'tp',    s: 'Target 1'  },
+        { p: plan.tp2, l: 'TP2',     k: 'tp',    s: 'Target 2'  },
+      ];
+  const ladder = rows.map(lv => {
+    const s = kindStyles[lv.k];
+    const pct = lv.k !== 'now' && spot ? pctFrom(spot, lv.p) : null;
+    return `<div class="flex items-center gap-3 px-3 py-2 border-l-2 ${s.accent} bg-zinc-950/60">
+      <div class="w-1.5 h-1.5 rounded-full ${s.dot}"></div>
+      <div class="text-[10px] uppercase tracking-wider w-16 ${s.text}">${esc(lv.l)}</div>
+      <div class="text-base text-zinc-100 tabular-nums flex-1">${esc(fmt.usd(lv.p))}</div>
+      ${pct != null ? `<div class="text-xs tabular-nums ${pct >= 0 ? 'text-emerald-400' : 'text-red-400'}">${esc(fmt.pct(pct))}</div>` : ''}
+      <div class="text-[10px] text-zinc-500 sans w-20 text-right">${esc(lv.s)}</div>
+    </div>`;
+  }).join('');
+
+  // Umur & countdown expiry (hanya relevan saat PENDING)
+  const ageH = (Date.now() - plan.cAt) / 3600e3;
+  const expiryLeft = plan.st === 'PENDING' ? Math.max(0, (plan.exp ?? 24) - ageH) : null;
+
+  return `<div class="border-2 ${dirCfg.border} bg-zinc-950 p-6 mb-3">
+    <div class="flex flex-col md:flex-row md:items-start md:justify-between gap-3 mb-4 pb-4 border-b border-zinc-800/60">
+      <div>
+        <div class="flex items-center gap-2 mb-1 flex-wrap">
+          <span class="text-[10px] uppercase tracking-[0.2em] text-zinc-500">🔒 Rencana Terkunci · Single Source of Truth</span>
+          <span class="text-[10px] text-zinc-600">·</span>
+          <span class="text-[10px] text-zinc-500">${esc(plan.id || '')}</span>
+        </div>
+        <div class="flex items-center gap-3">
+          <span class="text-4xl tracking-tight ${dirCfg.text}">${esc(plan.dir)}</span>
+          <span class="border px-2.5 py-1 text-xs ${st.badge}">${st.icon} ${esc(st.label)}</span>
+        </div>
+        <div class="text-xs text-zinc-500 mt-1.5 sans">${esc(st.desc)} · dibuat ${esc(fmt.ago(plan.cAt))} · sumber ${esc(plan.src || '—')}${expiryLeft != null ? ` · hangus dalam ${expiryLeft.toFixed(1)} jam bila belum tereksekusi` : ''}</div>
+        ${plan.note ? `<div class="text-[11px] text-zinc-600 sans mt-1 italic">${esc(plan.note)}</div>` : ''}
+      </div>
+      <button onclick="window._app.cancelPlan()" ${state.planBusy ? 'disabled' : ''}
+        class="border border-zinc-700 hover:border-red-500/50 px-3 py-2 text-[10px] uppercase tracking-[0.15em] text-red-400/80 hover:text-red-400 transition-colors disabled:opacity-50">
+        ${state.planBusy ? '...' : '✕ Batalkan rencana'}
+      </button>
+    </div>
+    <div class="space-y-1">${ladder}</div>
+    <div class="mt-3 text-[10px] text-zinc-600 sans">
+      Level TIDAK berubah sampai TP/SL tersentuh (satu-satunya pengecualian: SL pindah ke breakeven setelah TP1). Dipantau cron tiap 15 menit + notif Telegram.
+      Level berbasis Binance spot — harga Pluang bisa selisih tipis; anggap zona, bukan angka eksak.
+    </div>
+  </div>`;
+}
+
+/** Ringkasan review AI saat rencana aktif — pengganti hero (satu sumber angka) */
+function viewPlanReviewCard(analysis) {
+  const pr = analysis?.planReview;
+  const a = analysis?.tradeAction;
+  const meta = analysis?._meta || {};
+  const cfg = {
+    HOLD:            { icon: '🤝', label: 'HOLD',            cls: 'border-emerald-500/40 bg-emerald-500/5 text-emerald-400', desc: 'AI menilai kondisi masih mendukung rencana — tidak ada aksi.' },
+    TIGHTEN_SL:      { icon: '🔧', label: 'PERKETAT SL',     cls: 'border-blue-500/40 bg-blue-500/5 text-blue-400',          desc: 'AI menyarankan menaikkan SL ke arah profit (kunci sebagian risiko).' },
+    EMERGENCY_CLOSE: { icon: '🚨', label: 'EMERGENCY CLOSE', cls: 'border-red-500/50 bg-red-500/10 text-red-400',            desc: 'AI mendeteksi pembalikan ekstrem — pertimbangkan tutup posisi manual SEKARANG.' },
+  };
+  const c = pr ? (cfg[pr.type] || cfg.HOLD) : null;
+  return `<div class="border border-zinc-800 bg-zinc-950 p-5 mb-3">
+    <div class="flex items-center gap-2 mb-3 flex-wrap">
+      <span class="text-[10px] uppercase tracking-[0.2em] text-zinc-500">Review AI atas rencana aktif</span>
+      ${meta.model ? `<span class="text-[10px] text-zinc-600">·</span><span class="text-[10px] text-blue-400">🅖 ${esc(meta.model)}</span>` : ''}
+      ${a?.confidence ? `<span class="text-[10px] text-zinc-600">·</span><span class="text-[10px] text-zinc-400">confidence ${esc(a.confidence)}</span>` : ''}
+    </div>
+    ${c ? `
+      <div class="flex items-start gap-3">
+        <span class="border px-3 py-2 text-sm ${c.cls}">${c.icon} ${esc(c.label)}</span>
+        <div class="flex-1">
+          <div class="text-xs text-zinc-400 sans mb-1">${esc(c.desc)}</div>
+          <p class="text-sm text-zinc-200 sans leading-relaxed">${renderMd(pr.reasoning || '')}</p>
+          ${pr.type === 'TIGHTEN_SL' && pr.newSl ? `
+            <div class="mt-3 flex items-center gap-3">
+              <span class="text-xs text-zinc-400 sans">SL baru yang disarankan: <span class="text-blue-300 tabular-nums">${esc(fmt.usd(pr.newSl))}</span></span>
+              <button onclick="window._app.applyTightenSl(${Number(pr.newSl)})" ${state.planBusy ? 'disabled' : ''}
+                class="bg-blue-500 hover:bg-blue-400 text-black px-3 py-1.5 text-[10px] uppercase tracking-[0.15em] font-medium transition-colors disabled:opacity-50">
+                ${state.planBusy ? '...' : 'Terapkan SL baru'}
+              </button>
+            </div>` : ''}
+        </div>
+      </div>`
+    : `<p class="text-sm text-zinc-400 sans italic">AI tidak mengembalikan planReview — jalankan analisis ulang. Rencana terkunci tetap berlaku; angka analisis baru diabaikan selama rencana aktif.</p>`}
+  </div>`;
+}
+
+/** Riwayat rencana per coin — pengukur win rate RIIL (bukan perkiraan) */
+function viewPlanHistory(hist) {
+  if (!hist || !hist.length) return '';
+  const wins = hist.filter(h => h.st === 'CLOSED_TP2' || h.st === 'CLOSED_BE').length;
+  const losses = hist.filter(h => h.st === 'CLOSED_SL').length;
+  const decided = wins + losses;
+  const cumPnl = hist.reduce((s, h) => s + (h.pnl ?? 0), 0);
+  const stLabel = {
+    CLOSED_TP2: ['🏆 TP2', 'text-emerald-400'], CLOSED_BE: ['⚪ BE', 'text-zinc-300'],
+    CLOSED_SL: ['🛑 SL', 'text-red-400'], CLOSED_MANUAL: ['🚫 Manual', 'text-zinc-500'],
+    CLOSED_EXPIRED: ['⌛ Expired', 'text-zinc-500'], CLOSED_INVALID: ['❌ Invalid', 'text-zinc-500'],
+  };
+  const rows = hist.map(h => {
+    const [label, cls] = stLabel[h.st] || [h.st, 'text-zinc-400'];
+    return `<div class="flex items-center gap-3 text-xs py-1.5 border-b border-zinc-900 last:border-0">
+      <span class="w-14 ${h.dir === 'LONG' ? 'text-emerald-400' : 'text-red-400'}">${esc(h.dir)}</span>
+      <span class="w-24 ${cls}">${esc(label)}</span>
+      <span class="flex-1 text-zinc-600 sans">${esc(new Date(h.xAt || h.cAt).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }))}</span>
+      <span class="tabular-nums ${h.pnl == null ? 'text-zinc-600' : h.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}">${h.pnl != null ? (h.pnl >= 0 ? '+' : '') + h.pnl.toFixed(2) + '%' : '—'}</span>
+    </div>`;
+  }).join('');
+  return `<div class="border border-zinc-800 bg-zinc-950 p-5 mb-3">
+    <div class="flex items-center justify-between gap-3 mb-3 flex-wrap">
+      <span class="text-[10px] uppercase tracking-[0.15em] text-zinc-500">Riwayat Rencana · Track Record Riil</span>
+      <div class="flex items-center gap-3 text-xs">
+        <span class="text-zinc-400 sans">Win rate: <span class="tabular-nums ${decided && wins / decided >= 0.5 ? 'text-emerald-400' : 'text-zinc-200'}">${decided ? Math.round((wins / decided) * 100) + '%' : '—'}</span> <span class="text-zinc-600">(${wins}W/${losses}L)</span></span>
+        <span class="text-zinc-400 sans">Kumulatif: <span class="tabular-nums ${cumPnl >= 0 ? 'text-emerald-400' : 'text-red-400'}">${(cumPnl >= 0 ? '+' : '') + cumPnl.toFixed(2)}%</span></span>
+      </div>
+    </div>
+    ${rows}
+    <div class="mt-2 text-[10px] text-zinc-600 sans">Inilah angka keberhasilan sesungguhnya — kumpulkan 20-30 rencana (paper trade) sebelum menilai sistem &amp; kembali pakai uang riil.</div>
+  </div>`;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2154,6 +2679,23 @@ function viewTradeActionHero(analysis, currentPrice) {
       <div class="flex flex-wrap gap-2 md:gap-3 items-start">
         ${viewCycleStageBadge(analysis)}
         ${viewTimeSensitivityBadge(analysis)}
+        ${(() => {
+          // v13: asal level — validator selalu jalan, ini transparansinya
+          const src = analysis._levelsSource;
+          if (isWait || !src) return '';
+          const cfgSrc = {
+            ai:              ['border-emerald-500/30', 'text-emerald-400', 'AI ✓ tervalidasi'],
+            ai_snapped:      ['border-emerald-500/30', 'text-emerald-400', 'AI · snap ke engine'],
+            ai_repaired:     ['border-blue-500/30',    'text-blue-300',    'AI · diperbaiki 1×'],
+            engine_fallback: ['border-amber-500/40 bg-amber-500/10', 'text-amber-300', 'ENGINE (AI arah saja)'],
+            unvalidated:     ['border-amber-500/40 bg-amber-500/10', 'text-amber-300', 'TIDAK tervalidasi'],
+          }[src];
+          if (!cfgSrc) return '';
+          return `<div class="border px-3 py-2 ${cfgSrc[0]}">
+            <div class="text-[9px] uppercase tracking-[0.15em] text-zinc-500 mb-0.5">Level Source</div>
+            <div class="text-xs ${cfgSrc[1]}">${cfgSrc[2]}</div>
+          </div>`;
+        })()}
         <div class="border px-3 py-2 ${confColors[a.confidence] || confColors.LOW}">
           <div class="text-[9px] uppercase tracking-[0.15em] text-zinc-500 mb-0.5">Confidence</div>
           <div class="text-sm">${esc(a.confidence || 'LOW')}</div>
@@ -2209,6 +2751,14 @@ function viewTradeActionHero(analysis, currentPrice) {
           </div>` : ''}
         </div>
       </div>
+
+      ${!state.planByCoin?.[state.symbol] ? `<div class="mt-5 pt-4 border-t border-zinc-800/60 flex items-center gap-3 flex-wrap">
+        <button onclick="window._app.lockPlan()" ${state.planBusy ? 'disabled' : ''}
+          class="bg-emerald-500 hover:bg-emerald-400 text-black px-4 py-2.5 text-[10px] uppercase tracking-[0.15em] font-medium transition-colors disabled:opacity-50">
+          ${state.planBusy ? 'Mengunci...' : '🔒 Kunci sebagai Rencana'}
+        </button>
+        <span class="text-[10px] text-zinc-500 sans">Level terkunci sampai TP/SL tersentuh · dipantau cron 15 menit + notif Telegram${state.planSecret ? '' : ' — <b class="text-amber-400">isi Plan Secret di Settings dulu</b>'}</span>
+      </div>` : ''}
     `}
   </div>`;
 }
@@ -3733,8 +4283,15 @@ function render() {
     const net = snapshot.network;
     const mp = snapshot.mempool;
 
+    // v13: rencana terkunci menggantikan hero sebagai satu-satunya sumber angka
+    const activePlan = state.planByCoin?.[state.symbol] || null;
+    const planHist = state.planHistByCoin?.[state.symbol] || [];
+
     body = `
-      ${analyzing ? viewAnalyzingProgress() : (analysis ? viewTradeActionHero(analysis, t?.price) : viewAICTA())}
+      ${state.planError ? `<div class="border border-amber-500/40 bg-amber-500/5 p-3 mb-3 text-xs text-amber-300 sans">⚠ ${esc(state.planError)}</div>` : ''}
+      ${activePlan ? viewActivePlan(activePlan, t?.price) : ''}
+      ${analyzing ? viewAnalyzingProgress() : (analysis ? (activePlan ? viewPlanReviewCard(analysis) : viewTradeActionHero(analysis, t?.price)) : (activePlan ? '' : viewAICTA()))}
+      ${!analyzing ? viewPlanHistory(planHist) : ''}
 
       ${(!analyzing && analysis?.debate) ? `<div class="grid grid-cols-12 gap-3 mb-3"><div class="col-span-12">${viewDebateCard(analysis)}</div></div>` : ''}
 
@@ -3917,14 +4474,24 @@ window._app = {
   clearDataKey,
   setSymbol,
   toggleDebate,
+  // v13: rencana terkunci
+  lockPlan,
+  cancelPlan,
+  applyTightenSl,
+  savePlanSecret,
+  clearPlanSecret,
 };
 
 // Initial load
 loadSnapshot();
+fetchPlans();
 
 // Auto-refresh snapshot tiap 30s (skip kalau lagi loading / panel settings buka)
 setInterval(() => {
-  if (!state.loading && !state.analyzing && !state.showSettings) loadSnapshot();
+  if (!state.loading && !state.analyzing && !state.showSettings) {
+    loadSnapshot();
+    fetchPlans();   // sinkron dengan state cron — TP/SL hit kelihatan tanpa reload
+  }
 }, 30_000);
 
 // Re-render tiap 5s supaya "X ago" timestamp update

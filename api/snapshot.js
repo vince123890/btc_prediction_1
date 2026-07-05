@@ -15,6 +15,8 @@
 
 export const config = { runtime: 'edge' };
 
+import { computeLevelEngine } from './_lib/levels.js';
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Fetch helpers (with timeout)
 // ─────────────────────────────────────────────────────────────────────────────
@@ -421,13 +423,16 @@ async function sourceKlinesMulti(cfg) {
     fetchJSON(`https://api.binance.com/api/v3/klines?symbol=${cfg.binance}&interval=4h&limit=100`),
     fetchJSON(`https://api.binance.com/api/v3/klines?symbol=${cfg.binance}&interval=1d&limit=100`),
   ]);
-  // Binance kline format: [openTime, open, high, low, close, volume, ...]
+  // Binance kline format: [openTime, open, high, low, close, volume, closeTime,
+  //   quoteVol, trades, takerBuyBase, ...] — takerBuy dipakai level engine
+  //   untuk delta per candle (2×takerBuy − volume = net aggressor flow).
   const parse = r => ({
-    opens:   r.map(k => +k[1]),
-    highs:   r.map(k => +k[2]),
-    lows:    r.map(k => +k[3]),
-    closes:  r.map(k => +k[4]),
-    volumes: r.map(k => +k[5]),
+    opens:    r.map(k => +k[1]),
+    highs:    r.map(k => +k[2]),
+    lows:     r.map(k => +k[3]),
+    closes:   r.map(k => +k[4]),
+    volumes:  r.map(k => +k[5]),
+    takerBuy: r.map(k => +k[9]),
   });
   return {
     m30: parse(r30m),
@@ -2274,12 +2279,23 @@ export default async function handler(request) {
     }
   }
 
+  // ─── LEVEL ENGINE — zona akumulasi/distribusi + kandidat entry/SL/TP ──────
+  // WAJIB sebelum trim: butuh 100 candle 4H penuh (~17 hari struktur).
+  // Level deterministik ini jadi patokan tunggal — AI hanya memilih arah.
+  if (snapshot.klinesMulti) {
+    try {
+      snapshot.levelEngine = computeLevelEngine(snapshot.klinesMulti, snapshot);
+    } catch (e) {
+      snapshot.levelEngine = { quality: 'INSUFFICIENT', reason: String(e?.message || e).slice(0, 120) };
+    }
+  }
+
   // ─── Trim klinesMulti payload (keep secukupnya untuk visual) ─────────────
   if (snapshot.klinesMulti) {
     const trim = (tf, n) => {
       const k = snapshot.klinesMulti[tf];
       if (!k) return;
-      ['opens', 'highs', 'lows', 'closes', 'volumes'].forEach(key => {
+      ['opens', 'highs', 'lows', 'closes', 'volumes', 'takerBuy'].forEach(key => {
         if (k[key]) k[key] = k[key].slice(-n);
       });
     };

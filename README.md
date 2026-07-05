@@ -1,6 +1,6 @@
 # BTC Bandarmology Intelligence
 
-Dashboard trading Bitcoin/crypto (BTC/ETH/SOL/XRP) yang menghasilkan sinyal **LONG/SHORT/WAIT** dengan trade plan (entry/SL/TP) berbasis ATR/VWAP/volume/swing support-resistance, menggabungkan ~20-30 sumber data pasar gratis/BYOK dengan Google Gemini sebagai reasoning engine. Bersifat **advisory-only** — tidak ada eksekusi order otomatis.
+Dashboard trading Bitcoin/crypto (BTC/ETH/SOL/XRP) yang menghasilkan sinyal **LONG/SHORT/WAIT** dengan trade plan (entry/SL/TP) berbasis **level engine deterministik** (zona akumulasi/distribusi dari volume profile 4H + delta taker + swing S/R), menggabungkan ~20-30 sumber data pasar gratis/BYOK dengan Google Gemini sebagai reasoning engine. Bersifat **advisory-only** — tidak ada eksekusi order otomatis.
 
 Requirement lengkap ada di [specs/001-btc-council-core/spec.md](specs/001-btc-council-core/spec.md).
 
@@ -40,6 +40,23 @@ Setup (semua gratis):
 Run pertama mengirim pesan "Alert aktif" berisi sinyal saat ini; run berikutnya diam kecuali sinyal berubah. Response JSON endpoint menampilkan status per coin untuk debugging (`notified`, `composite`, error per sumber).
 
 > Catatan: Vercel Cron di plan Hobby dibatasi 1×/hari, karena itu pakai cron eksternal untuk frekuensi 15–30 menit.
+
+## Rencana Terkunci — Single Source of Truth (v13)
+
+Masalah yang diperbaiki: dulu level entry/SL/TP dikarang ulang oleh AI setiap analisis (bisa berubah tiap 15 menit, bahkan salah skala total seperti XRP SL $7/TP $21 akibat bug pembulatan data prompt). Sekarang:
+
+1. **Level engine deterministik** (`api/_lib/levels.js`, ikut di payload `/api/snapshot` sebagai `levelEngine`): zona akumulasi/distribusi dihitung dari volume profile 100 candle 4H + delta taker-buy, tepi zona dikuantisasi ke grid 0.25×ATR supaya **stabil antar-run**. Kandidat entry/SL/TP1/TP2 LONG & SHORT diturunkan dari struktur, bukan dari LLM.
+2. **AI hanya memilih arah**: prompt mewajibkan Gemini memakai kandidat engine (toleransi ±0.25×ATR). Output divalidasi di kode (urutan, jarak vs ATR, jangkar ke kandidat, RR dihitung ulang); melanggar → 1× perbaikan → masih gagal → level diambil langsung dari engine (badge "ENGINE" di dashboard). Angka mustahil tidak bisa tampil lagi.
+3. **Rencana terkunci**: dari hasil analisis LONG/SHORT yang valid, klik **"🔒 Kunci sebagai Rencana"**. Sejak itu entry/SL/TP1/TP2 TIDAK berubah sampai TP/SL tersentuh (pengecualian tunggal: SL pindah ke breakeven setelah TP1). Cron `/api/alert` memantau harga (termasuk wick candle 30m antar-run) dan mengirim notif Telegram: entry tercapai, TP1/TP2/SL kena, kedaluwarsa (default 24 jam bila belum tereksekusi), atau peringatan struktur berubah. Analisis AI berikutnya hanya boleh menyarankan HOLD / perketat SL / emergency close — tidak pernah mengganti level.
+4. **Cron juga bisa mengusulkan rencana sendiri** saat tidak ada plan aktif, tapi HANYA jika semuanya setuju: rule signal LONG/SHORT + kandidat engine dengan RR ≥ 1.5 + smart money score ekstrem searah (≥60 LONG / ≤40 SHORT).
+5. **Track record otomatis**: rencana yang selesai masuk riwayat (win rate & PnL kumulatif tampil di dashboard). **Kumpulkan 20–30 rencana sebagai paper trade dulu sebelum kembali memakai uang riil** — win rate 70-80% bukan ekspektasi realistis untuk sistem mana pun; yang membuat profit adalah RR ≥ 1.5 + disiplin SL.
+
+Setup: tidak ada env var baru — cukup buka Settings di dashboard dan isi **Plan Secret** dengan nilai `ALERT_SECRET` yang sama dengan di Vercel. State plan disimpan di pesan ter-pin Telegram (marker `SIGNAL_STATE_V2`; state lama V1 dimigrasi otomatis), dibaca/ditulis lewat `/api/plan`.
+
+Catatan:
+- Kandidat bisa kosong saat struktur tipis (mis. breakout ATH baru → tidak ada zona di atas). Itu bukan bug — arah tanpa struktur pendukung memang seharusnya WAIT.
+- Level berbasis Binance spot; harga Pluang/broker lain bisa selisih ~0.1–0.5%. Perlakukan entry sebagai zona.
+- TP dan SL tersentuh dalam jendela 15 menit yang sama → resolusi konservatif (SL didahulukan), disebut di notif.
 
 ## Dokumentasi
 

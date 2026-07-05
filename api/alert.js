@@ -1,41 +1,45 @@
 // /api/alert.js
 // =============================================================================
-//  Signal Alert → Telegram · Vercel Edge Function
+//  Plan Monitor + Signal Alert → Telegram · Vercel Edge Function
 // =============================================================================
 //  Dipanggil cron eksternal (cron-job.org / GitHub Actions / UptimeRobot)
-//  tiap 15-30 menit. TANPA AI — sinyal dihitung rule-based dari snapshot
-//  yang sudah punya sinyal komposit (trendContext + smartMoneyScore +
-//  marketRegime). Notifikasi Telegram HANYA dikirim saat sinyal BERUBAH
-//  (mis. WAIT→LONG). User menindaklanjuti dengan analisis Gemini di
-//  dashboard seperti biasa (BYOK tetap di browser, tidak ada key AI di sini).
+//  tiap 15-30 menit. TANPA AI. Dua tugas per coin:
 //
-//  State "sinyal terakhir" disimpan TANPA database (sistem tetap stateless
-//  di sisi kita): pesan ter-pin di chat Telegram dipakai sebagai penyimpan
-//  state, di-edit setiap kali sinyal berubah.
+//  1. PEMANTAU RENCANA TERKUNCI (single source of truth):
+//     Plan (entry/SL/TP1/TP2) yang tersimpan di state TIDAK PERNAH digeser —
+//     cron hanya mengecek harga (ekstrem candle 30m sejak cek terakhir, wick
+//     ikut kebaca) lalu menggerakkan status: PENDING → ACTIVE → TP1_HIT →
+//     CLOSED_TP2 / CLOSED_SL / CLOSED_BE, atau CLOSED_EXPIRED / CLOSED_INVALID.
+//     Satu-satunya perubahan level yang diizinkan: SL → breakeven setelah TP1.
+//     TP dan SL tersentuh di jendela yang sama → resolusi konservatif (SL dulu).
 //
-//  ENV (Vercel → Settings → Environment Variables):
-//    TELEGRAM_BOT_TOKEN  wajib   — token bot dari @BotFather
-//    TELEGRAM_CHAT_ID    wajib   — chat id tujuan (lihat README)
-//    ALERT_SECRET        wajib   — string acak; cron memanggil ?secret=<ini>
-//    ALERT_SYMBOLS       opsional — default "BTC" (contoh: "BTC,ETH,SOL")
-//    DASHBOARD_URL       opsional — link dashboard di pesan (default: origin)
+//  2. PENGUSUL RENCANA BARU (hanya saat TIDAK ada plan):
+//     Semua harus setuju — rule signal (hysteresis) LONG/SHORT + kandidat
+//     level engine arah itu ada (RR1 ≥ 1.5) + smartMoneyScore ekstrem searah
+//     (≥60 LONG / ≤40 SHORT). Level diambil APA ADANYA dari level engine.
+//
+//  State di pesan ter-pin Telegram (SIGNAL_STATE_V2, lihat _lib/tgstate.js) —
+//  dibagi dengan /api/plan sehingga dashboard & Telegram selalu satu angka.
+//
+//  ENV: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, ALERT_SECRET (wajib),
+//       ALERT_SYMBOLS (default "BTC"), DASHBOARD_URL (opsional)
 // =============================================================================
 
 export const config = { runtime: 'edge' };
 
-const STATE_MARKER = 'SIGNAL_STATE_V1';
-const TG_BASE = 'https://api.telegram.org';
+import {
+  tg, escTg, fmtUsd, readState, writeState, newPlanId, closePlan,
+  planPnlPct, buildPlanMessage,
+} from './_lib/tgstate.js';
+
 const SNAPSHOT_TIMEOUT = 20_000;
+const M30_MS = 30 * 60 * 1000;
 
-// ─────────────────────────────────────────────────────────────────────────────
-//  Helpers
-// ─────────────────────────────────────────────────────────────────────────────
-
-async function fetchJSON(fetchUrl, timeout = SNAPSHOT_TIMEOUT, init = {}) {
+async function fetchJSON(fetchUrl, timeout = SNAPSHOT_TIMEOUT) {
   const ctrl = new AbortController();
   const tid = setTimeout(() => ctrl.abort(), timeout);
   try {
-    const r = await fetch(fetchUrl, { ...init, signal: ctrl.signal });
+    const r = await fetch(fetchUrl, { signal: ctrl.signal });
     const d = await r.json().catch(() => null);
     if (!r.ok) throw new Error(`HTTP ${r.status} · ${String(fetchUrl).slice(0, 80)}`);
     return d;
@@ -44,43 +48,17 @@ async function fetchJSON(fetchUrl, timeout = SNAPSHOT_TIMEOUT, init = {}) {
   }
 }
 
-/** Telegram Bot API call — throw kalau ok:false supaya error kelihatan di log cron */
-async function tg(token, method, payload) {
-  const d = await fetchJSON(`${TG_BASE}/bot${token}/${method}`, 10_000, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  }).catch(e => ({ ok: false, description: e.message }));
-  if (!d?.ok) throw new Error(`Telegram ${method}: ${d?.description || 'unknown error'}`);
-  return d.result;
-}
-
-/** Escape untuk parse_mode HTML Telegram */
-function escTg(s) {
-  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-/** Format USD desimal adaptif — sama dengan fmt.usd di app.js (XRP jangan tampil "$1") */
-function fmtUsd(n) {
-  const v = Number(n);
-  const a = Math.abs(v);
-  const digits = a >= 1000 ? 0 : a >= 10 ? 2 : a >= 0.01 ? 4 : 6;
-  return '$' + v.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
-}
-
 const json = (status, body) => new Response(JSON.stringify(body), {
   status,
   headers: { 'content-type': 'application/json' },
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Rule-based signal — LONG / SHORT / WAIT tanpa AI
+//  Rule-based signal — LONG / SHORT / WAIT tanpa AI (gerbang proposal)
 // ─────────────────────────────────────────────────────────────────────────────
-//  Komposit dua sinyal yang sudah dihitung snapshot.js:
-//    • trendContext.summary.score (−6..+6) — struktur trend M30/H1/H4/D1 (bobot 60%)
-//    • smartMoneyScore.score (0..100)      — flow bandarmologi CVD/LS/OI/ETF (bobot 40%)
-//  Hysteresis: threshold masuk posisi (0.35) lebih tinggi dari threshold
-//  keluar (0.20) supaya sinyal tidak bolak-balik tiap run saat di perbatasan.
+//  Komposit dua sinyal snapshot: trendContext.summary.score (60%) +
+//  smartMoneyScore.score (40%), dengan hysteresis ENTER 0.35 / EXIT 0.20
+//  supaya tidak bolak-balik saat di perbatasan.
 
 function computeRuleSignal(s, prevDirection) {
   const trendScore = s.trendContext?.summary?.score;   // −6..+6
@@ -90,7 +68,7 @@ function computeRuleSignal(s, prevDirection) {
   if (trendScore != null) { composite += (trendScore / 6) * 0.6; weight += 0.6; }
   if (smScore != null)    { composite += ((smScore - 50) / 50) * 0.4; weight += 0.4; }
   if (weight === 0) return null;
-  composite = composite / weight;   // normalisasi kalau salah satu komponen absen
+  composite = composite / weight;
 
   const ENTER = 0.35, EXIT = 0.20;
   let direction;
@@ -111,37 +89,159 @@ function computeRuleSignal(s, prevDirection) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Pesan notifikasi (HTML)
+//  Ekstrem harga sejak cek terakhir — dari candle 30m (wick antar-run kebaca)
 // ─────────────────────────────────────────────────────────────────────────────
 
-function buildMessage({ sym, snap, sig, prev }, dashboardUrl) {
+function windowExtremes(snap, sinceTs) {
+  const m30 = snap.klinesMulti?.m30;
+  const spot = snap.ticker?.price;
+  if (!m30?.highs?.length) return { hi: spot, lo: spot };
+  const n = Math.min(m30.highs.length,
+    Math.max(1, Math.ceil((Date.now() - (sinceTs || Date.now())) / M30_MS)));
+  const highs = m30.highs.slice(-n);
+  const lows = m30.lows.slice(-n);
+  return {
+    hi: Math.max(...highs, spot ?? -Infinity),
+    lo: Math.min(...lows, spot ?? Infinity),
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Evaluasi lifecycle plan — MUTASI STATUS SAJA, level tidak pernah digeser
+//  (satu pengecualian: SL → breakeven setelah TP1).
+//  @returns array of {kind, plan, extra} untuk notifikasi
+// ─────────────────────────────────────────────────────────────────────────────
+
+function evaluatePlan(coinState, snap) {
+  const plan = coinState.plan;
+  if (!plan) return [];
+  const events = [];
+  const spot = snap.ticker?.price;
+  const { hi, lo } = windowExtremes(snap, plan.chk);
+  const long = plan.dir === 'LONG';
+  const touchedSL  = long ? lo <= plan.sl  : hi >= plan.sl;
+  const touchedTP1 = long ? hi >= plan.tp1 : lo <= plan.tp1;
+  const touchedTP2 = long ? hi >= plan.tp2 : lo <= plan.tp2;
+  const inZone     = long ? lo <= plan.eH  : hi >= plan.eL;
+  const bothTouched = touchedSL && (touchedTP1 || touchedTP2);
+  const ambiguityNote = bothTouched
+    ? 'TP dan SL tersentuh di jendela yang sama — resolusi konservatif: SL didahulukan.' : null;
+
+  if (plan.st === 'PENDING') {
+    // Kedaluwarsa dulu (tidak ada posisi, tidak ada PnL)
+    if (Date.now() - plan.cAt > (plan.exp ?? 24) * 3600e3) {
+      closePlan(coinState, 'CLOSED_EXPIRED', null);
+      return [{ kind: 'EXPIRED', plan, extra: { price: spot } }];
+    }
+    // Tembus SL tanpa sempat notif entry → setup gagal (bukan loss tercatat,
+    // karena eksekusi manual belum mungkin terjadi tanpa notif ENTRY)
+    if (touchedSL) {
+      closePlan(coinState, 'CLOSED_INVALID', null);
+      return [{ kind: 'INVALID', plan, extra: { price: spot } }];
+    }
+    if (inZone) {
+      plan.st = 'ACTIVE';
+      plan.aAt = Date.now();
+      events.push({ kind: 'ENTRY', plan, extra: { price: spot } });
+      // JANGAN evaluasi TP/SL di jendela yang sama dengan entry — user baru
+      // dapat notif sekarang; run berikutnya yang menilai.
+      plan.chk = Date.now();
+      return events;
+    }
+  } else if (plan.st === 'ACTIVE') {
+    if (touchedSL) {   // konservatif: SL dicek duluan
+      const exit = plan.sl;
+      closePlan(coinState, 'CLOSED_SL', exit);
+      return [{ kind: 'SL', plan, extra: { price: spot, pnl: planPnlPct(plan, exit), footer: ambiguityNote } }];
+    }
+    if (touchedTP2) {   // lompatan besar: TP1+TP2 dalam satu jendela
+      const exit = plan.tp2;
+      closePlan(coinState, 'CLOSED_TP2', exit);
+      return [{ kind: 'TP2', plan, extra: { price: spot, pnl: planPnlPct(plan, exit) } }];
+    }
+    if (touchedTP1) {
+      plan.st = 'TP1_HIT';
+      const be = +(((plan.eL + plan.eH) / 2).toFixed(6));
+      plan.sl = be;   // satu-satunya pergeseran level yang diizinkan
+      events.push({ kind: 'TP1', plan, extra: { price: spot, pnl: planPnlPct(plan, plan.tp1) } });
+    }
+  } else if (plan.st === 'TP1_HIT') {
+    const beTouched = long ? lo <= plan.sl : hi >= plan.sl;
+    if (beTouched) {   // konservatif: BE dicek duluan
+      const exit = plan.sl;
+      closePlan(coinState, 'CLOSED_BE', exit);
+      return [{ kind: 'BE', plan, extra: { price: spot, pnl: planPnlPct(plan, exit), footer: ambiguityNote } }];
+    }
+    if (touchedTP2) {
+      const exit = plan.tp2;
+      closePlan(coinState, 'CLOSED_TP2', exit);
+      return [{ kind: 'TP2', plan, extra: { price: spot, pnl: planPnlPct(plan, exit) } }];
+    }
+  }
+
+  // Invalidasi struktural — NOTIF SAJA (sekali), level tidak diubah otomatis
+  if (coinState.plan && !plan.warned) {
+    const engine = snap.levelEngine;
+    const sms = snap.smartMoneyScore?.score;
+    if (engine?.quality === 'OK' && sms != null) {
+      const entryMid = (plan.eL + plan.eH) / 2;
+      const zoneStillValid = (engine.zones || []).some(z =>
+        z.kind === (long ? 'ACC' : 'DIST') && entryMid >= z.lo - engine.atrH4 && entryMid <= z.hi + engine.atrH4);
+      const smsFlipped = long ? sms <= 30 : sms >= 70;
+      if (!zoneStillValid && smsFlipped) {
+        plan.warned = 1;
+        events.push({ kind: 'WARN', plan, extra: { price: spot } });
+      }
+    }
+  }
+
+  if (coinState.plan) plan.chk = Date.now();
+  return events;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Proposal plan baru — hanya saat tidak ada plan & SEMUA sinyal setuju
+// ─────────────────────────────────────────────────────────────────────────────
+
+function proposePlan(sym, snap, sig) {
+  if (!sig || sig.direction === 'WAIT') return null;
+  const engine = snap.levelEngine;
+  if (engine?.quality !== 'OK') return null;
+  const long = sig.direction === 'LONG';
+  const cand = long ? engine.candidates?.long : engine.candidates?.short;
+  if (!cand || cand.rr1 < 1.5) return null;
+  const sms = snap.smartMoneyScore?.score;
+  if (sms == null || (long ? sms < 60 : sms > 40)) return null;
+
+  return {
+    id: newPlanId(sym),
+    dir: sig.direction,
+    eL: cand.entryLow, eH: cand.entryHigh,
+    sl: cand.sl, sl0: cand.sl,
+    tp1: cand.tp1, tp2: cand.tp2,
+    st: 'PENDING',
+    cAt: Date.now(),
+    exp: 24,
+    chk: Date.now(),
+    src: 'cron',
+    note: (cand.basis?.[0] || 'level engine').slice(0, 120),
+  };
+}
+
+// ── Pesan perubahan sinyal (hanya dikirim saat TIDAK ada plan aktif) ─────────
+function buildSignalMessage({ sym, snap, sig, prev }, dashboardUrl) {
   const icon = sig.direction === 'LONG' ? '🟢' : sig.direction === 'SHORT' ? '🔴' : '⚪';
-  const price = snap.ticker?.price;
-  const chg = snap.ticker?.change24h;
   const trend = snap.trendContext?.summary;
   const sm = snap.smartMoneyScore;
-  const regime = snap.marketRegime;
-  const funding = snap.funding?.fundingRate;
-  const fg = snap.fearGreed;
-  const cascade = snap.cascadeProbability;
-
   const lines = [
     prev
       ? `${icon} <b>${escTg(sym)} — Sinyal berubah: ${escTg(prev)} → ${escTg(sig.direction)}</b> (${escTg(sig.confidence)})`
       : `${icon} <b>${escTg(sym)} — Alert aktif. Sinyal saat ini: ${escTg(sig.direction)}</b> (${escTg(sig.confidence)})`,
-    price != null
-      ? `Harga: ${fmtUsd(price)}`
-        + (chg != null ? ` (${chg >= 0 ? '+' : ''}${Number(chg).toFixed(2)}% 24h)` : '')
-      : null,
-    '',
+    snap.ticker?.price != null ? `Harga: ${fmtUsd(snap.ticker.price)}` : null,
     trend ? `📊 Trend: ${escTg(trend.verdict)} (skor ${trend.score >= 0 ? '+' : ''}${trend.score}/6)` : null,
-    sm ? `🐋 Smart money: ${sm.score}/100 ${escTg(sm.direction)} (${escTg(sm.conviction)})` : null,
-    regime ? `⚙️ Regime: ${escTg(regime.label)} (health ${regime.healthScore}/100)` : null,
-    funding != null ? `💰 Funding: ${Number(funding).toFixed(4)}%` + (fg ? ` · F&amp;G: ${fg.value} (${escTg(fg.label)})` : '') : null,
-    cascade ? `⚠️ Risiko cascade: ${escTg(cascade.riskLevel)} (${cascade.probability}%)` : null,
-    regime?.note ? `\n<i>${escTg(regime.note)}</i>` : null,
-    '',
-    `Tindak lanjuti dengan analisis AI di dashboard:\n${escTg(dashboardUrl)}`,
+    sm ? `🐋 Smart money: ${sm.score}/100 ${escTg(sm.direction)}` : null,
+    `\nBelum jadi rencana terkunci — rencana dibuat hanya saat sinyal + struktur + smart money SEMUA setuju.`,
+    `Dashboard: ${escTg(dashboardUrl)}`,
   ];
   return lines.filter(l => l != null).join('\n');
 }
@@ -172,80 +272,93 @@ export default async function handler(request) {
     .split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
   const dashboardUrl = process.env.DASHBOARD_URL || url.origin;
 
-  // ── 1. Baca state sinyal terakhir dari pesan ter-pin di chat ──────────────
-  let state = {}, pinnedId = null;
-  try {
-    const chat = await tg(token, 'getChat', { chat_id: chatId });
-    const pin = chat.pinned_message;
-    if (pin?.text?.startsWith(STATE_MARKER)) {
-      pinnedId = pin.message_id;
-      state = JSON.parse(pin.text.slice(STATE_MARKER.length).trim() || '{}');
-    }
-  } catch (_) { /* chat belum ada pin / getChat gagal → mulai fresh */ }
+  // ── 1. Baca state (V2, migrasi otomatis dari V1) ──────────────────────────
+  const { state, pinnedId } = await readState(token, chatId);
+  const stateBefore = JSON.stringify(state);
 
-  // ── 2. Snapshot + rule signal per coin (paralel) ──────────────────────────
+  // ── 2. Snapshot per coin (paralel) ─────────────────────────────────────────
   const results = await Promise.allSettled(symbols.map(async (sym) => {
     const snap = await fetchJSON(`${url.origin}/api/snapshot?symbol=${sym}`);
     if (!snap || snap.error) throw new Error(snap?.message || snap?.error || 'snapshot kosong');
-    const prev = state[sym]?.d || null;
-    const sig = computeRuleSignal(snap, prev);
-    if (!sig) throw new Error('data trend/smart-money tidak cukup untuk sinyal');
-    return { sym, snap, sig, prev };
+    return { sym, snap };
   }));
 
-  const newState = { ...state };
-  const changes = [];
   const report = [];
+  const outbox = [];   // { sym, text, revertTo } — kirim setelah semua evaluasi
 
   results.forEach((r, i) => {
     const sym = symbols[i];
     if (r.status !== 'fulfilled') {
       report.push({ symbol: sym, error: String(r.reason?.message || r.reason).slice(0, 200) });
-      return;   // state coin ini tidak disentuh — coba lagi di run berikutnya
+      return;   // state coin ini tidak disentuh — coba lagi run berikutnya
     }
-    const { sig, prev } = r.value;
-    newState[sym] = { d: sig.direction, c: sig.composite, ts: Date.now() };
-    const changed = prev !== sig.direction;
-    if (changed) changes.push(r.value);
-    report.push({ symbol: sym, signal: sig.direction, composite: sig.composite, prev, notified: changed });
+    const { snap } = r.value;
+    const coinState = state[sym] || (state[sym] = {});
+    // Salinan untuk revert kalau notif gagal terkirim — run berikutnya
+    // mendeteksi transisi yang sama dan mengirim ulang (pola commit e769ba6).
+    const revertTo = JSON.stringify(coinState);
+
+    // 2a. Rule signal (hysteresis pakai arah tersimpan)
+    const prev = coinState.sig?.d || null;
+    const sig = computeRuleSignal(snap, prev);
+    if (sig) coinState.sig = { d: sig.direction, c: sig.composite, ts: Date.now() };
+
+    // 2b. Ada plan → pantau lifecycle (level TIDAK digeser)
+    const events = evaluatePlan(coinState, snap);
+    for (const ev of events) {
+      outbox.push({ sym, revertTo, text: buildPlanMessage(ev.kind, sym, ev.plan, ev.extra) });
+    }
+
+    // 2c. Tidak ada plan → usulkan kalau SEMUA setuju; kalau tidak, notif
+    //     perubahan sinyal biasa (heads-up, bukan rencana).
+    //     events.length === 0 = cool-down: plan yang BARU ditutup run ini
+    //     tidak langsung diganti plan baru di napas yang sama.
+    if (!coinState.plan && sig && events.length === 0) {
+      const proposal = proposePlan(sym, snap, sig);
+      if (proposal) {
+        coinState.plan = proposal;
+        outbox.push({ sym, revertTo, text: buildPlanMessage('NEW', sym, proposal, { price: snap.ticker?.price }) });
+      } else if (prev !== sig.direction) {
+        outbox.push({ sym, revertTo, text: buildSignalMessage({ sym, snap, sig, prev }, dashboardUrl) });
+      }
+    }
+
+    report.push({
+      symbol: sym,
+      signal: sig?.direction ?? null,
+      composite: sig?.composite ?? null,
+      plan: coinState.plan ? { id: coinState.plan.id, dir: coinState.plan.dir, st: coinState.plan.st } : null,
+      events: events.map(e => e.kind),
+    });
   });
 
-  // ── 3. Kirim notifikasi untuk tiap perubahan sinyal ───────────────────────
+  // ── 3. Kirim notifikasi; gagal → revert state coin itu supaya run
+  //       berikutnya mendeteksi transisi yang sama dan kirim ulang ───────────
   const sendErrors = [];
-  for (const c of changes) {
+  const failedSyms = new Set();
+  for (const m of outbox) {
+    if (failedSyms.has(m.sym)) continue;   // coin sudah di-revert, jangan kirim sebagian
     try {
       await tg(token, 'sendMessage', {
         chat_id: chatId,
-        text: buildMessage(c, dashboardUrl),
+        text: m.text,
         parse_mode: 'HTML',
         disable_web_page_preview: true,
       });
     } catch (e) {
-      sendErrors.push({ symbol: c.sym, error: e.message });
-      // Notif gagal terkirim → kembalikan state coin ini ke nilai lama supaya
-      // run berikutnya mendeteksi perubahan yang sama dan mencoba kirim ulang.
-      // Tanpa ini, state baru tersimpan dan notifikasi hilang permanen.
-      if (state[c.sym]) newState[c.sym] = state[c.sym];
-      else delete newState[c.sym];
-      const rep = report.find(x => x.symbol === c.sym);
-      if (rep) rep.notified = false;
+      sendErrors.push({ symbol: m.sym, error: e.message });
+      failedSyms.add(m.sym);
+      state[m.sym] = JSON.parse(m.revertTo);
+      const rep = report.find(x => x.symbol === m.sym);
+      if (rep) rep.reverted = true;
     }
   }
 
-  // ── 4. Simpan state ke pesan ter-pin (hanya jika berubah) ─────────────────
+  // ── 4. Simpan state (hanya jika berubah) ───────────────────────────────────
   let stateSaved = false;
-  if (JSON.stringify(newState) !== JSON.stringify(state)) {
-    const stateText = `${STATE_MARKER}\n${JSON.stringify(newState)}`;
+  if (JSON.stringify(state) !== stateBefore) {
     try {
-      if (pinnedId) {
-        await tg(token, 'editMessageText', { chat_id: chatId, message_id: pinnedId, text: stateText });
-      } else {
-        const m = await tg(token, 'sendMessage', { chat_id: chatId, text: stateText, disable_notification: true });
-        // Pin bisa gagal di group kalau bot bukan admin — state tetap terkirim,
-        // tapi run berikutnya tidak menemukannya → notif "Alert aktif" terulang.
-        // Solusi: jadikan bot admin dengan izin pin (lihat README).
-        await tg(token, 'pinChatMessage', { chat_id: chatId, message_id: m.message_id, disable_notification: true });
-      }
+      await writeState(token, chatId, pinnedId, state);
       stateSaved = true;
     } catch (e) {
       sendErrors.push({ state: e.message });
@@ -257,7 +370,7 @@ export default async function handler(request) {
   return json(200, {
     ok: sendErrors.length === 0,
     symbols: report,
-    notificationsSent: changes.length - sendErrors.filter(e => e.symbol).length,
+    notificationsSent: outbox.length - sendErrors.filter(e => e.symbol).length,
     stateSaved,
     ...(sendErrors.length ? { sendErrors } : {}),
     ms: Date.now() - t0,
