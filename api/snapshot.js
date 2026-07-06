@@ -1842,7 +1842,7 @@ function computeSmartMoneyScore(snapshot) {
     const w = 10;
     if (bbl.washoutSignal === 'LONG_WASHOUT')   bullPts += w;  // kapitulasi → contrarian bullish
     else if (bbl.washoutSignal === 'SHORT_SQUEEZE') bullPts += w * 0.8;
-    else if (bbl.momentum === 'SHORTS_DOMINATED') bearPts += w * 0.5; // short squeeze done?
+    else if (bbl.momentum === 'LONGS_DOMINATED') bearPts += w * 0.5; // banyak long kena → bearish
     totalWeight += w;
   }
 
