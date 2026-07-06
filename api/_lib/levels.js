@@ -94,10 +94,23 @@ function buildZones(h4, spot, atrH4) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function buildCandidate(dir, ctx) {
-  const { zones, spot, atrH4, swing, high24h, low24h, d1High, d1Low } = ctx;
+  const { zones, spot, atrH4, swing, high24h, low24h, d1High, d1Low, trendVerdict } = ctx;
   const long = dir === 'LONG';
   const reach = Math.max(1.5 * atrH4, 0.025 * spot);   // jarak maksimal entry dari spot
   const rp = v => roundPrice(v, spot);
+
+  // Trend gate: tolak entry counter-trend di downtrend/uptrend kuat — zona
+  // ber-volume tinggi di tengah trend besar yang belum selesai sering adalah
+  // redistribution/markdown re-test, bukan akumulasi sungguhan (metodologi
+  // Wyckoff: butuh Spring/SOS dulu, bukan sekadar volume+delta positif).
+  const blockedByTrend = long
+    ? trendVerdict === 'STRONG_DOWNTREND'
+    : trendVerdict === 'STRONG_UPTREND';
+  if (blockedByTrend) {
+    return { candidate: null, reason: long
+      ? 'trend H4/D1 STRONG_DOWNTREND — entry akumulasi diblokir (kemungkinan redistribution/markdown re-test, bukan akumulasi sungguhan)'
+      : 'trend H4/D1 STRONG_UPTREND — entry distribusi diblokir (kemungkinan re-accumulation, bukan distribusi sungguhan)' };
+  }
 
   // Zona entry: akumulasi (LONG) / distribusi (SHORT) terdekat dalam jangkauan
   const entryZones = zones.filter(z =>
@@ -176,8 +189,9 @@ export function computeLevelEngine(km, snapshot) {
   }
 
   const { zones, poc } = buildZones(h4, spot, atrH4);
+  const trendVerdict = snapshot?.trendContext?.summary?.verdict ?? null;
   const ctx = {
-    zones, spot, atrH4,
+    zones, spot, atrH4, trendVerdict,
     swing: snapshot.advanced?.h4?.swing,
     high24h: snapshot.ticker?.high24h,
     low24h: snapshot.ticker?.low24h,
@@ -193,6 +207,7 @@ export function computeLevelEngine(km, snapshot) {
     atrH4: roundPrice(atrH4, atrH4),
     vwapH4: snapshot.advanced?.h4?.vwap != null ? roundPrice(snapshot.advanced.h4.vwap, spot) : null,
     poc,
+    trendVerdict,
     zones,
     candidates: {
       long: long.candidate,

@@ -21,7 +21,7 @@ export const config = { runtime: 'edge' };
 
 import { validateTradeLevels } from './_lib/levels.js';
 import {
-  tg, readState, writeState, newPlanId, closePlan, buildPlanMessage,
+  tg, readState, writeState, newPlanId, closePlan, buildPlanMessage, tvCode,
 } from './_lib/tgstate.js';
 
 const CORS = {
@@ -139,6 +139,7 @@ export default async function handler(request) {
       chk: Date.now(),
       src: p.src === 'ai' ? 'ai' : 'manual',
       ...(p.note ? { note: String(p.note).slice(0, 120) } : {}),
+      ...(tvCode(snap?.trendContext?.summary?.verdict) ? { tv: tvCode(snap.trendContext.summary.verdict) } : {}),
     };
     // Harga sudah di dalam zona entry saat dibuat → langsung ACTIVE
     if (spot >= coinState.plan.eL && spot <= coinState.plan.eH) {

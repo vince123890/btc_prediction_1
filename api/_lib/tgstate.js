@@ -18,6 +18,17 @@
 // =============================================================================
 
 export const STATE_MARKER_V2 = 'SIGNAL_STATE_V2';
+
+// Kode 1 huruf untuk trendVerdict saat plan dibuat/ditutup — audit ringan
+// untuk memutuskan apakah ambang trend gate (levels.js) perlu diturunkan
+// kalau pola CLOSED_SL berulang. Hemat karakter (limit pinned message 4096).
+const TV_CODE = {
+  STRONG_UPTREND: 'U', UPTREND_BIAS: 'u', SIDEWAYS: 's',
+  MIXED: 'm', DOWNTREND_BIAS: 'd', STRONG_DOWNTREND: 'D',
+};
+export function tvCode(verdict) {
+  return TV_CODE[verdict] || null;
+}
 const STATE_MARKER_V1 = 'SIGNAL_STATE_V1';
 const TG_BASE = 'https://api.telegram.org';
 export const HIST_CAP = 5;
@@ -160,6 +171,7 @@ export function closePlan(coinState, status, exitPrice) {
     st: status,
     cAt: plan.cAt,
     xAt: Date.now(),
+    ...(plan.tv ? { tv: plan.tv } : {}),
     ...(exitPrice != null && plan.st !== 'PENDING' ? { pnl: planPnlPct(plan, exitPrice) } : {}),
   };
   coinState.hist = [entry, ...(coinState.hist || [])].slice(0, HIST_CAP);

@@ -29,7 +29,7 @@ export const config = { runtime: 'edge' };
 
 import {
   tg, escTg, fmtUsd, readState, writeState, newPlanId, closePlan,
-  planPnlPct, buildPlanMessage,
+  planPnlPct, buildPlanMessage, tvCode,
 } from './_lib/tgstate.js';
 
 const SNAPSHOT_TIMEOUT = 20_000;
@@ -225,6 +225,7 @@ function proposePlan(sym, snap, sig) {
     chk: Date.now(),
     src: 'cron',
     note: (cand.basis?.[0] || 'level engine').slice(0, 120),
+    ...(tvCode(snap?.trendContext?.summary?.verdict) ? { tv: tvCode(snap.trendContext.summary.verdict) } : {}),
   };
 }
 
